@@ -16,7 +16,7 @@ function clearLogs() {
 }
 
 const stubs = {
-  secrets: { ANTHROPIC_API_KEY: 'sk-test', ALLOWED_EMAILS: 'test@example.com' },
+  secrets: { ALLOWED_EMAILS: 'test@example.com' },
   authEmail: 'test@example.com',
   authError: null,
   // Shape of a real Google token: verified email + google.com provider.
@@ -98,20 +98,26 @@ function entriesJson(n) {
   })));
 }
 
-// Stubs global.fetch with a reply sequence (last reply repeats).
-// Returns the captured request bodies.
+// Stubs global.fetch with a reply sequence (last reply repeats) for the
+// Messages API. The metadata server and token exchange get canned replies.
+// Returns the captured Messages API calls.
 function stubFetch(replies) {
   const calls = [];
-  global.fetch = async (url, opts) => {
-    calls.push({ url, body: JSON.parse(opts.body), signal: opts.signal });
+  global.fetch = async (url, opts = {}) => {
+    if (String(url).startsWith('http://metadata.google.internal/')) return new Response('google-jwt');
+    if (String(url).endsWith('/v1/oauth/token')) {
+      return Response.json({ access_token: 'sk-ant-oat01-test', token_type: 'Bearer', expires_in: 600 });
+    }
+    calls.push({ url, body: JSON.parse(opts.body), signal: opts.signal, headers: new Headers(opts.headers) });
     const next = replies[Math.min(calls.length - 1, replies.length - 1)];
     return typeof next === 'function' ? next(calls.length) : next;
   };
   return calls;
 }
 
-const okReply = (data) => ({ ok: true, status: 200, json: async () => data });
-const errReply = (status, data = {}) => ({ ok: false, status, json: async () => data });
+// Factories: a Response body can only be read once, so build one per call.
+const okReply = (data) => () => Response.json(data);
+const errReply = (status, data = {}) => () => Response.json(data, { status });
 
 module.exports = {
   handlers, stubs, logged, clearLogs,

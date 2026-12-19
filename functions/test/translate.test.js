@@ -20,7 +20,7 @@ function textData(text, extra = {}) {
 }
 
 beforeEach(() => {
-  stubs.secrets = { ANTHROPIC_API_KEY: 'sk-test', ALLOWED_EMAILS: 'test@example.com' };
+  stubs.secrets = { ALLOWED_EMAILS: 'test@example.com' };
   stubs.authEmail = 'test@example.com';
   stubs.authError = null;
   stubs.authEmailVerified = true;
@@ -206,6 +206,8 @@ describe('translate happy path', () => {
     const lastBlock = sent.system[sent.system.length - 1];
     assert.deepEqual(lastBlock.cache_control, { type: 'ephemeral' });
     assert.ok(calls[0].signal instanceof AbortSignal);
+    assert.equal(calls[0].headers.get('authorization'), 'Bearer sk-ant-oat01-test');
+    assert.equal(calls[0].headers.get('x-api-key'), null);
   });
 
   it('keeps the cached system prefix identical across chunks', async () => {
