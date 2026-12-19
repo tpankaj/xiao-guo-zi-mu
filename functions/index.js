@@ -3,16 +3,16 @@ const { defineSecret } = require('firebase-functions/params');
 const { initializeApp } = require('firebase-admin/app');
 const { getAuth } = require('firebase-admin/auth');
 const { getAppCheck } = require('firebase-admin/app-check');
+const Anthropic = require('@anthropic-ai/sdk');
+const { oidcFederationProvider } = require('@anthropic-ai/sdk/lib/credentials/oidc-federation');
 
 initializeApp();
 
-const anthropicKey  = defineSecret('ANTHROPIC_API_KEY');
 const allowedEmails = defineSecret('ALLOWED_EMAILS');
 
 const MODEL = 'claude-haiku-5-5';
 const MAX_CHUNK_BYTES = 200 * 1024;
 const FETCH_TIMEOUT_MS = 60000;
-const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504, 529]);
 const MAX_TOKENS = 16000;
 
 // Static instructions, identical for every chunk of every file, so the API
@@ -127,33 +127,40 @@ async function verifyAndCheckAccess(req, res) {
   return decoded;
 }
 
-async function callAnthropic(apiKey, body) {
-  const maxAttempts = 3;
-  let lastRes = null;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    console.log('anthropic call', { attempt, model: body.model, chunkLength: body.messages[0].content.length });
-    try {
-      const res = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
-      if (res.ok || !RETRYABLE_STATUS.has(res.status)) return res;
-      console.error('anthropic retryable error', { attempt, status: res.status });
-      lastRes = res;
-    } catch (err) {
-      console.error('anthropic request failed', { attempt, error: err && err.message });
-    }
-    if (attempt < maxAttempts) await new Promise(r => setTimeout(r, 2000 * Math.pow(2, attempt - 1)));
-  }
-  if (lastRes) return lastRes;
-  throw new Error('Anthropic API unreachable after retries');
+// Keyless auth (Workload Identity Federation). These IDs are not secrets: they
+// only work together with a Google-signed token for TRANSLATE_SA.
+const TRANSLATE_SA = 'translate-fn@xiao-guo-zimu.iam.gserviceaccount.com';
+const ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
+const METADATA_URL =
+  'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity' +
+  `?audience=${ANTHROPIC_BASE_URL}&format=full`;
+
+async function googleIdentityToken() {
+  const res = await fetch(METADATA_URL, {
+    headers: { 'Metadata-Flavor': 'Google' },
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) throw new Error(`metadata server returned ${res.status}`);
+  return (await res.text()).trim();
 }
+
+// Module scope, so warm instances reuse the cached access token. The SDK
+// refreshes it before expiry and retries 408/409/429/5xx and network errors.
+const anthropic = new Anthropic({
+  credentials: oidcFederationProvider({
+    identityTokenProvider: googleIdentityToken,
+    federationRuleId: 'fdrl_01QKceVzqAUawAYXkPHT3qz8',
+    organizationId: '16d2fa1c-9ef2-40e8-ab22-22b4ae1f5903',
+    serviceAccountId: 'svac_01Ub8YewWnUFL1p7HYWTJjjw',
+    workspaceId: 'wrkspc_018HG3KSZzMNhpZpMT426hZA',
+    baseURL: ANTHROPIC_BASE_URL,
+    fetch: (...args) => fetch(...args),
+  }),
+  baseURL: ANTHROPIC_BASE_URL,
+  fetch: (...args) => fetch(...args),
+  timeout: FETCH_TIMEOUT_MS,
+  maxRetries: 2,
+});
 
 exports.verify = onRequest(
   { secrets: [allowedEmails], timeoutSeconds: 10 },
@@ -165,7 +172,7 @@ exports.verify = onRequest(
 );
 
 exports.translate = onRequest(
-  { secrets: [anthropicKey, allowedEmails], timeoutSeconds: 300 },
+  { secrets: [allowedEmails], serviceAccount: TRANSLATE_SA, timeoutSeconds: 300 },
   async (req, res) => {
     if (req.method !== 'POST') {
       res.status(405).json({ error: 'Method not allowed' });
@@ -198,9 +205,9 @@ exports.translate = onRequest(
 
     console.log('translate request', { inputEntries, chunkLength: srtChunk.length, email: decoded.email });
 
-    let anthropicRes;
+    let data;
     try {
-      anthropicRes = await callAnthropic(anthropicKey.value(), {
+      data = await anthropic.messages.create({
         model: MODEL,
         max_tokens: MAX_TOKENS,
         output_config: { effort: 'low' },
@@ -214,19 +221,17 @@ exports.translate = onRequest(
             srtChunk,
         }],
       });
-    } catch {
-      res.status(502).json({ error: 'Upstream API unreachable', retryable: true });
+    } catch (err) {
+      // APIError with a status = Anthropic answered; anything else = network
+      // failure or a failed token exchange.
+      console.error('anthropic error', { name: err.name, status: err.status, message: err.message });
+      if (err instanceof Anthropic.APIError && err.status) {
+        res.status(502).json({ error: err.error?.error?.message || 'Upstream API error' });
+      } else {
+        res.status(502).json({ error: 'Upstream API unreachable', retryable: true });
+      }
       return;
     }
-
-    if (!anthropicRes.ok) {
-      const err = await anthropicRes.json().catch(() => ({}));
-      console.error('anthropic error', { status: anthropicRes.status, message: err.error?.message });
-      res.status(502).json({ error: err.error?.message || 'Upstream API error' });
-      return;
-    }
-
-    const data = await anthropicRes.json();
 
     if (data.stop_reason === 'refusal') {
       console.error('translate: model refused the request', { stopReason: data.stop_reason, ...usageInfo(data.usage) });
